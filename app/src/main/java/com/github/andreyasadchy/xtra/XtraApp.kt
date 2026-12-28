@@ -50,6 +50,8 @@ class XtraApp : Application(), SingletonImageLoader.Factory {
         xtraModule = XtraModule(this)
         com.github.andreyasadchy.xtra.ui.tv.TvToast.init(this)
         com.github.andreyasadchy.xtra.ui.tv.TvBlacklist.load(this)
+        com.github.andreyasadchy.xtra.ui.tv.TvExperimentalAdblock.normalizePrefs(this)
+        com.github.andreyasadchy.xtra.ui.main.MainViewModel.normalizeUpdatePrefs(this)
         if (com.github.andreyasadchy.xtra.ui.view.TvUi.isTv(this)) {
             com.github.andreyasadchy.xtra.ui.tv.TvLauncherSyncWorker.schedule(this)
             registerTvAppLeaveGuard()

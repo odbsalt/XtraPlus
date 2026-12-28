@@ -69,9 +69,15 @@ object TvPreviewSource {
     }
 
     private val previewers = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Previewer, Boolean>())
+    private val inPlayerPreviewers = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Previewer, Boolean>())
 
     fun register(previewer: Previewer) {
         previewers.add(previewer)
+    }
+
+    /** Registers an in-player previewer (e.g. TvStreamSwitcher) so leaving the app always releases it cleanly. */
+    fun registerInPlayer(previewer: Previewer) {
+        inPlayerPreviewers.add(previewer)
     }
 
     /** Releases preview ExoPlayers held by other browsing screens so at most one preview player stays in RAM. */
@@ -89,8 +95,11 @@ object TvPreviewSource {
     }
 
     /** Releases all preview ExoPlayers immediately (e.g. when entering a real player or backgrounding the app). */
-    fun releaseAll() {
+    fun releaseAll(includeInPlayer: Boolean = false) {
         previewers.toList().forEach { it.releasePreview() }
+        if (includeInPlayer) {
+            inPlayerPreviewers.toList().forEach { it.releasePreview() }
+        }
     }
 
     /** True while a player or the multi-stream is on screen: the lists behind it play no preview. */
@@ -237,6 +246,7 @@ object TvPreviewSource {
         includeAccountToken: Boolean,
         clientIdOverride: String? = null,
         deviceIdOverride: String? = null,
+        playSessionId: String? = null,
     ): String? {
         val xtraModule = (context.applicationContext as XtraApp).xtraModule
         return try {
@@ -262,11 +272,8 @@ object TvPreviewSource {
                 proxyPassword = null,
                 proxyTimeout = null,
                 enableIntegrity = false,
-                deviceIdOverride = if (useAnonBackup) {
-                    deviceIdOverride ?: TwitchApiHelper.getAnonymousBackupDeviceId()
-                } else {
-                    null
-                },
+                deviceIdOverride = deviceIdOverride,
+                playSessionId = playSessionId,
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -381,7 +388,6 @@ object TvPreviewSource {
             winnerKey = winner?.first,
             winnerIsProxy = winner?.second == true,
         )
-        val anonDeviceId = TwitchApiHelper.getAnonymousBackupDeviceId()
         val firstReachable = AtomicReference<String?>(fallback)
 
         val matched = TvAdblockBackupPolicy.probeCandidates(
@@ -396,7 +402,8 @@ object TvPreviewSource {
                 supportedCodecs = "h264",
                 includeAccountToken = false,
                 clientIdOverride = cand.clientIdOverride,
-                deviceIdOverride = anonDeviceId,
+                deviceIdOverride = null,
+                playSessionId = TwitchApiHelper.generateBackupPlaySessionId(),
             ) ?: return@probeCandidates null
             val probed = probeMasterForVariant(probeClient, masterUrl, maxHeight) ?: return@probeCandidates null
             firstReachable.compareAndSet(null, probed.variantUrl)
@@ -455,7 +462,6 @@ object TvPreviewSource {
             winnerIsProxy = false,
         ).filterNot { it.isProxy }
 
-        val anonDeviceId = TwitchApiHelper.getAnonymousBackupDeviceId()
         val firstReachable = AtomicReference<String?>(null)
 
         val matched = TvAdblockBackupPolicy.probeCandidates(
@@ -470,7 +476,8 @@ object TvPreviewSource {
                 supportedCodecs = codecs,
                 includeAccountToken = false,
                 clientIdOverride = cand.clientIdOverride,
-                deviceIdOverride = anonDeviceId,
+                deviceIdOverride = null,
+                playSessionId = TwitchApiHelper.generateBackupPlaySessionId(),
             ) ?: return@probeCandidates null
             val probed = probeMasterForVariant(probeClient, masterUrl, maxHeight) ?: return@probeCandidates null
             firstReachable.compareAndSet(null, probed.variantUrl)

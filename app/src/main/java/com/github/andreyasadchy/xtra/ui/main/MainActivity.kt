@@ -90,6 +90,7 @@ import com.github.andreyasadchy.xtra.ui.login.LoginActivity
 import com.github.andreyasadchy.xtra.ui.main.MainViewModel.Companion.MainViewModelFactory
 import com.github.andreyasadchy.xtra.ui.player.BasePlaybackService
 import com.github.andreyasadchy.xtra.ui.player.ExoPlayerFragment
+import com.github.andreyasadchy.xtra.ui.player.ExoPlayerService
 import com.github.andreyasadchy.xtra.ui.player.MediaPlayerFragment
 import com.github.andreyasadchy.xtra.ui.player.PlayerFragment
 import com.github.andreyasadchy.xtra.ui.player.TvStreamSwitcher
@@ -139,6 +140,47 @@ class MainActivity : AppCompatActivity() {
         private const val QUEUE_FRESH_MS = 30_000L
         /** Settle delay before auto-switching sections when stepping through the TV side menu without OK. */
         private const val TV_MENU_HOVER_SETTLE_MS = 350L
+
+        /** TV Screen Off / Blackout: volume keys adjust sound silently without waking the screen. */
+        internal fun shouldWakeFromTvBlackout(keyCode: Int): Boolean {
+            return keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+                keyCode != KeyEvent.KEYCODE_VOLUME_DOWN &&
+                keyCode != KeyEvent.KEYCODE_VOLUME_MUTE
+        }
+
+        /**
+         * Mobile: only auto-restore a saved playback state when an active background/Cast session is still running
+         * in this process or the user explicitly tapped the playback notification (never after force-close / OS kill).
+         */
+        internal fun shouldRestoreMobilePlayerState(
+            intentAction: String?,
+            launchedFromHistory: Boolean,
+            isPlaybackServiceActive: Boolean,
+        ): Boolean {
+            if (isPlaybackServiceActive) return true
+            return intentAction == INTENT_OPEN_PLAYER && !launchedFromHistory
+        }
+
+        /**
+         * Mobile: when Android recreates MainActivity with a savedInstanceState after killing the process in the
+         * background, FragmentManager resurrects any PlayerFragment that was open. Drop it if no playback service
+         * or Cast session is alive in this process (configuration changes keep the live service in RAM).
+         */
+        internal fun shouldDropRestoredMobilePlayerFragment(
+            hasLiveService: Boolean,
+            isCastActive: Boolean,
+        ): Boolean = !hasLiveService && !isCastActive
+
+        /**
+         * Mobile: when returning to an existing MainActivity whose playback service already stopped itself after
+         * the 10-minute paused idle timeout, drop the orphaned PlayerFragment before it can restart playback.
+         */
+        internal fun shouldDropIdleMobilePlayerFragment(
+            hasFragment: Boolean,
+            stoppedByIdleTimeout: Boolean,
+            hasLiveService: Boolean,
+            isCastActive: Boolean,
+        ): Boolean = hasFragment && stoppedByIdleTimeout && !hasLiveService && !isCastActive
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -176,6 +218,21 @@ class MainActivity : AppCompatActivity() {
         }
         // Google Cast: only mobile UI + Play services + ExoPlayer + switch on, otherwise no CastContext at all
         com.github.andreyasadchy.xtra.cast.CastManager.init(this)
+        if (!resources.getBoolean(R.bool.isTv) && savedInstanceState != null) {
+            val restoredPlayer = supportFragmentManager.findFragmentById(R.id.playerContainer) as? PlayerFragment
+            val hasLiveService = ExoPlayerService.hasLiveInstance() ||
+                com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.hasLiveInstance()
+            if (restoredPlayer != null && shouldDropRestoredMobilePlayerFragment(
+                    hasLiveService = hasLiveService,
+                    isCastActive = com.github.andreyasadchy.xtra.cast.CastManager.isConnected,
+                )
+            ) {
+                supportFragmentManager.beginTransaction().remove(restoredPlayer).commitNowAllowingStateLoss()
+                playerFragment = null
+                viewModel.isPlayerOpened = false
+                viewModel.deletePlaybackStates()
+            }
+        }
         // favorite channels, read before the followed streams are loaded (TV and mobile)
         com.github.andreyasadchy.xtra.ui.tv.TvFavorites.load(this)
         if (resources.getBoolean(R.bool.isTv)) {
@@ -1286,10 +1343,17 @@ class MainActivity : AppCompatActivity() {
     private var oledScreensaverView: View? = null
     private var oledScreensaverActive = false
     private var oledWakeKeyCode = 0
+    private var tvBlackoutView: View? = null
+    private var tvBlackoutActive = false
+    private var tvBlackoutWakeKeyCode = 0
     private val oledScreensaverHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val oledScreensaverTick: Runnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
+            if (tvBlackoutActive) {
+                oledScreensaverHandler.postDelayed(this, 5_000L)
+                return
+            }
             val timeoutSec = prefs().getString(C.TV_OLED_SCREENSAVER_TIMEOUT, "0")?.toLongOrNull() ?: 0L
             if (timeoutSec <= 0L) {
                 dismissTvOledScreensaver()
@@ -1303,6 +1367,48 @@ class MainActivity : AppCompatActivity() {
                 showTvOledScreensaver()
             }
             oledScreensaverHandler.postDelayed(this, 5_000L)
+        }
+    }
+
+    fun isTvBlackoutActive(): Boolean = tvBlackoutActive
+
+    fun enterTvBlackout() {
+        if (!isTv || tvBlackoutActive || isFinishing || isDestroyed) return
+        tvBlackoutActive = true
+        tvBlackoutWakeKeyCode = 0
+        dismissTvOledScreensaver()
+        com.github.andreyasadchy.xtra.ui.tv.TvPreviewSource.releaseAll()
+        val player = playerFragment as? PlayerFragment
+        player?.hideControllerImmediateForBlackout()
+        player?.setTvBlackoutVideoDisabled(true)
+        val overlay = tvBlackoutView ?: View(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+            elevation = 10_500f
+            alpha = 0f
+            visibility = View.GONE
+            this@MainActivity.findViewById<ViewGroup>(android.R.id.content)?.addView(
+                this,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            tvBlackoutView = this
+        }
+        overlay.animate().cancel()
+        overlay.bringToFront()
+        overlay.visibility = View.VISIBLE
+        overlay.animate().alpha(1f).setDuration(250L).start()
+    }
+
+    fun exitTvBlackout() {
+        if (!tvBlackoutActive && tvBlackoutView?.visibility != View.VISIBLE) return
+        tvBlackoutActive = false
+        (playerFragment as? PlayerFragment)?.setTvBlackoutVideoDisabled(false)
+        tvBlackoutView?.let { v ->
+            v.animate().cancel()
+            v.alpha = 0f
+            v.visibility = View.GONE
         }
     }
 
@@ -1364,6 +1470,10 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean {
         if (ev?.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
             lastUserInteractionAt = android.os.SystemClock.elapsedRealtime()
+            if (tvBlackoutActive) {
+                exitTvBlackout()
+                return true
+            }
             if (oledScreensaverActive) {
                 dismissTvOledScreensaver()
                 return true
@@ -1588,6 +1698,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (tvBlackoutActive) {
+            if (!shouldWakeFromTvBlackout(event.keyCode)) {
+                return super.dispatchKeyEvent(event)
+            }
+            lastUserInteractionAt = android.os.SystemClock.elapsedRealtime()
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                tvBlackoutWakeKeyCode = event.keyCode
+                exitTvBlackout()
+            }
+            return true
+        }
+        if (tvBlackoutWakeKeyCode != 0 && event.keyCode == tvBlackoutWakeKeyCode) {
+            if (event.action == KeyEvent.ACTION_UP || event.isCanceled) {
+                tvBlackoutWakeKeyCode = 0
+            }
+            return true
+        }
         if (oledScreensaverActive) {
             lastUserInteractionAt = android.os.SystemClock.elapsedRealtime()
             if (event.action == KeyEvent.ACTION_DOWN) {
@@ -2829,6 +2956,24 @@ class MainActivity : AppCompatActivity() {
     private var recreatingActivity = false
 
     override fun onStart() {
+        if (!isTv && shouldDropIdleMobilePlayerFragment(
+                hasFragment = supportFragmentManager.findFragmentById(R.id.playerContainer) is PlayerFragment,
+                stoppedByIdleTimeout = ExoPlayerService.stoppedByIdleTimeout ||
+                    com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.stoppedByIdleTimeout,
+                hasLiveService = ExoPlayerService.hasLiveInstance() ||
+                    com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.hasLiveInstance(),
+                isCastActive = com.github.andreyasadchy.xtra.cast.CastManager.isConnected,
+            )
+        ) {
+            (supportFragmentManager.findFragmentById(R.id.playerContainer) as? PlayerFragment)?.let { stale ->
+                supportFragmentManager.beginTransaction().remove(stale).commitNowAllowingStateLoss()
+            }
+            playerFragment = null
+            viewModel.isPlayerOpened = false
+            ExoPlayerService.stoppedByIdleTimeout = false
+            com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.stoppedByIdleTimeout = false
+            viewModel.deletePlaybackStates()
+        }
         super.onStart()
         leaveHandler.removeCallbacks(leaveApp)
         if (isTv) {
@@ -2850,13 +2995,15 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         oledScreensaverHandler.removeCallbacks(oledScreensaverTick)
         dismissTvOledScreensaver()
+        exitTvBlackout()
         if (isTv && ::binding.isInitialized) {
             tvLiveAlerts.stop()
-            com.github.andreyasadchy.xtra.ui.tv.TvPreviewSource.releaseAll()
+            com.github.andreyasadchy.xtra.ui.tv.TvPreviewSource.releaseAll(includeInPlayer = true)
         }
         leaveHandler.removeCallbacks(leaveApp)
         keepPlayerInBackground = false
         if (isTv && !openingOwnScreen && !isChangingConfigurations && !recreatingActivity) {
+            com.github.andreyasadchy.xtra.ui.player.TvStreamSwitcher.dismissActive(this)
             val player = playerFragment as? PlayerFragment
             if (player?.keepsPlayingWhenAppLeft() == true) {
                 keepPlayerInBackground = true
@@ -4253,6 +4400,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPlayer(fragment: Fragment) {
+        ExoPlayerService.stoppedByIdleTimeout = false
+        com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.stoppedByIdleTimeout = false
         playerFragment = fragment
         supportFragmentManager.beginTransaction()
             .replace(R.id.playerContainer, fragment).commit()
@@ -4474,6 +4623,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun closePlayer(focusHome: Boolean = true) {
+        exitTvBlackout()
         cancelPendingStreamSwitch()
         binding.root.removeCallbacks(keepFocusInPlayerAction)
         currentClipId = null
@@ -4532,7 +4682,22 @@ class MainActivity : AppCompatActivity() {
                         viewModel.deletePlaybackStates()
                     }
                 } else if (prefs.getString(C.PLAYER, C.EXOPLAYER) != C.MEDIA_PLAYER) {
-                    viewModel.getPlaybackStates()
+                    val launchedFromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+                    if (shouldRestoreMobilePlayerState(
+                            intentAction = intent?.action,
+                            launchedFromHistory = launchedFromHistory,
+                            isPlaybackServiceActive = ExoPlayerService.isActiveBackgroundSession() ||
+                                com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.isActiveBackgroundSession(),
+                        )
+                    ) {
+                        viewModel.getPlaybackStates()
+                    } else {
+                        viewModel.deletePlaybackStates()
+                    }
+                } else {
+                    if (!com.github.andreyasadchy.xtra.ui.player.MediaPlayerService.isActiveBackgroundSession()) {
+                        viewModel.deletePlaybackStates()
+                    }
                 }
             }
         } else {

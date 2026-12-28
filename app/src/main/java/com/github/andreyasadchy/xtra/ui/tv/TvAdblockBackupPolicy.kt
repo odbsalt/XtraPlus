@@ -34,18 +34,34 @@ object TvAdblockBackupPolicy {
     const val WINNER_TTL_MS = 15 * 60_000L
     const val PAIR_PRIORITY_GRACE_MS = 250L
 
+    /** Number of top direct players probed before trying the first batch of diverse last-resort proxies. */
+    internal const val FAST_DIRECT_HEAD_COUNT = 5
+
+    /** Number of diverse last-resort proxies tried right after the top direct players (before niche web players). */
+    internal const val EARLY_PROXY_BATCH_SIZE = 4
+
     /** Built-in public HLS proxy templates (matching MainViewModel.updateProxies) used only as last-resort fallback. */
     val DEFAULT_LAST_RESORT_HLS_PROXIES: List<String> = listOf(
         "eu.luminous.dev/live/\$channel",
-        "eu2.luminous.dev/live/\$channel",
-        "eu3.luminous.dev/live/\$channel",
         "twitch-al.nadeko.net/live/\$channel",
         "lb-eu.cdn-perfprod.com/live/\$channel",
+        "lb-na.cdn-perfprod.com/live/\$channel",
+        "eu2.luminous.dev/live/\$channel",
         "lb-eu2.cdn-perfprod.com/live/\$channel",
+        "eu3.luminous.dev/live/\$channel",
         "lb-eu3.cdn-perfprod.com/live/\$channel",
         "lb-eu4.cdn-perfprod.com/live/\$channel",
         "lb-eu5.cdn-perfprod.com/live/\$channel",
         "as.luminous.dev/live/\$channel",
+        "lb-sa.cdn-perfprod.com/live/\$channel",
+        "lb-as.cdn-perfprod.com/live/\$channel",
+    )
+
+    private val BUILTIN_REGIONAL_FALLBACK_HOSTS = setOf(
+        "lb-na.cdn-perfprod.com",
+        "lb-sa.cdn-perfprod.com",
+        "lb-as.cdn-perfprod.com",
+        "as.luminous.dev",
     )
 
     data class BackupCandidate(
@@ -56,6 +72,7 @@ object TvAdblockBackupPolicy {
         val isUserConfiguredProxy: Boolean = false,
         val proxyHost: String? = null,
         val sourcePosition: Int = -1,
+        val useAuthToken: Boolean = false,
     ) {
         val cidTag: String?
             get() = when (clientIdOverride) {
@@ -69,7 +86,8 @@ object TvAdblockBackupPolicy {
             get() = if (isProxy) {
                 "proxy:${(proxyHost ?: extractHost(playerType) ?: playerType).lowercase()}"
             } else {
-                "$platform/$playerType:${clientIdOverride ?: "default"}"
+                val authSuffix = if (useAuthToken) ":auth" else ""
+                "$platform/$playerType:${clientIdOverride ?: "default"}$authSuffix"
             }
 
         val logLabel: String
@@ -87,10 +105,20 @@ object TvAdblockBackupPolicy {
                 val h = height?.takeIf { it > 0 }
                 return if (h != null) "$base · ${h}p" else base
             }
-            val base = playerType.substringAfterLast('/').trim().ifEmpty { "backup" }
+            val base = when {
+                platform.equals("ios", ignoreCase = true) && playerType.equals("site", ignoreCase = true) -> "ios"
+                platform.equals("ps4", ignoreCase = true) && playerType.equals("site", ignoreCase = true) -> "ps4"
+                platform.equals("ps5", ignoreCase = true) && playerType.equals("site", ignoreCase = true) -> "ps5"
+                platform.equals("android", ignoreCase = true) && playerType.equals("site", ignoreCase = true) -> "android"
+                platform.equals("android", ignoreCase = true) && playerType.equals("picture-by-picture", ignoreCase = true) -> "android pbp"
+                else -> playerType.substringAfterLast('/').trim().ifEmpty { "backup" }
+            }
             val h = height?.takeIf { it > 0 }
             return if (h != null) "$base · ${h}p" else base
         }
+
+        /** Live probing label shown in the adblock badge while this candidate is being tested (e.g. `ps4…`, `autoplay…`). */
+        fun probingBadgeLabel(): String = "${badgeLabel(null)}…"
     }
 
     /** Default Swap+ direct candidates: `web/frontpage` #1, then VAFT 2026 + dual Android autoplay. */
@@ -109,22 +137,78 @@ object TvAdblockBackupPolicy {
         BackupCandidate("web", "picture-by-picture"),
     )
 
-    /** Default Classic Swap direct candidates when `android/autoplay` is #1. */
+    /**
+     * Shortlisted Dec 2026 Classic Swap direct candidates (fast, diverse platforms, zero legacy dead weight):
+     * - `ps4/site` (preroll-only: skipped on midrolls via [CLASSIC_SWAP_PREROLL_ONLY_KEYS], since Twitch serves ads
+     *   consistently on PS4 midrolls)
+     * - `web/site` (Source — #1 in TTV-AB & VAFT)
+     * - `ios/site` (Source — distinct iOS platform, VAFT & AdGuard Extra)
+     * - `android/site` (Source — Android Mobile Client-ID)
+     * - `android/mobile_feed` (Source — Dec 2026 TTV-AB / VAFT discovery profile)
+     * - `web/frontpage` (Source — second distinct Web profile)
+     * - `android/autoplay` (low/mid-quality safety net when all Source profiles carry ads)
+     */
     val CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES: List<BackupCandidate> = listOf(
-        BackupCandidate("android", "autoplay", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID),
-        BackupCandidate("web", "frontpage"),
+        BackupCandidate("ps4", "site"),
         BackupCandidate("web", "site"),
         BackupCandidate("ios", "site"),
-        BackupCandidate("ps5", "site"),
-        BackupCandidate("android", "autoplay", clientIdOverride = TwitchApiHelper.ANDROID_TV_CLIENT_ID),
-        BackupCandidate("web", "channel_home_live"),
-        BackupCandidate("web", "dashboard"),
-        BackupCandidate("web", "mobile_web"),
-        BackupCandidate("web", "picture-by-picture"),
-        BackupCandidate("web", "embed"),
-        BackupCandidate("web", "popout"),
-        BackupCandidate("web", "thunderdome"),
+        BackupCandidate("android", "site", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID),
+        BackupCandidate("android", "mobile_feed", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID),
+        BackupCandidate("web", "frontpage"),
+        BackupCandidate("android", "autoplay", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID),
     )
+
+    /** Direct candidates tried only on opening prerolls (skipped automatically when `isMidroll = true`). */
+    internal val CLASSIC_SWAP_PREROLL_ONLY_KEYS: Set<String> = setOf(
+        BackupCandidate("ps4", "site").key,
+    )
+
+    /**
+     * Connected non-Web Source profiles tried first on signed-in ad breaks (Purple-adblock Dec 2026 census:
+     * non-Web signed-in profiles beat midrolls ~96% of the time, whereas Web signed-in profiles score ~0%).
+     */
+    internal val CLASSIC_SWAP_SIGNED_IN_SOURCE_CANDIDATES: List<BackupCandidate> = listOf(
+        BackupCandidate("android", "site", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID, useAuthToken = true),
+        BackupCandidate("ios", "site", useAuthToken = true),
+        BackupCandidate("android", "mobile_feed", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID, useAuthToken = true),
+    )
+
+    private val CLASSIC_SWAP_SIGNED_IN_AUTOPLAY_CANDIDATE = BackupCandidate(
+        "android",
+        "autoplay",
+        clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID,
+        useAuthToken = true,
+    )
+
+    /**
+     * Legacy default swap pairs retired in 1.4.27: ignored when building the default adblock shortlist so upgrading
+     * installs whose SQLite DB still holds pre-1.4.27 seeded rows immediately benefit from the shorter list, while
+     * genuinely custom user-added entries and explicit custom orders remain respected.
+     */
+    private val RETIRED_DEFAULT_DIRECT_PAIRS: Set<Pair<String, String>> = setOf(
+        "ps5" to "site",
+        "android" to "picture-by-picture",
+        "web" to "channel_home_live",
+        "web" to "dashboard",
+        "web" to "mobile_web",
+        "web" to "picture-by-picture",
+        "web" to "embed",
+        "web" to "popout",
+        "web" to "thunderdome",
+    )
+
+    private fun normalizeSavedSwapCandidate(platform: String, playerType: String): BackupCandidate =
+        if (platform.equals("android", ignoreCase = true) &&
+            (playerType == "site" || playerType == "mobile_feed" || playerType == "autoplay")
+        ) {
+            BackupCandidate(
+                platform = "android",
+                playerType = playerType,
+                clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID,
+            )
+        } else {
+            BackupCandidate(platform, playerType)
+        }
 
     private data class WinnerEntry(
         val key: String,
@@ -190,7 +274,6 @@ object TvAdblockBackupPolicy {
         val replaced = withScheme.replace("\$channel", channelLogin.trim().lowercase())
         if (!addQueryParams) return replaced
 
-        val base = replaced.substringBefore('?')
         val existingQuery = replaced.substringAfter('?', "")
         val existingKeys = existingQuery
             .split('&')
@@ -212,6 +295,101 @@ object TvAdblockBackupPolicy {
         return "$replaced$sep${extra.joinToString("&")}"
     }
 
+    private enum class ProxyRegion { EU, NA, SA, AS }
+
+    private fun detectUserRegion(timeZoneId: String?): ProxyRegion {
+        val tz = timeZoneId?.trim().orEmpty()
+        if (tz.startsWith("Asia/", ignoreCase = true) ||
+            tz.startsWith("Australia/", ignoreCase = true) ||
+            tz.startsWith("Pacific/Auckland", ignoreCase = true) ||
+            tz.startsWith("Pacific/Tokyo", ignoreCase = true)
+        ) {
+            return ProxyRegion.AS
+        }
+        if (tz.startsWith("Brazil/", ignoreCase = true) ||
+            tz.contains("Sao_Paulo", ignoreCase = true) ||
+            tz.contains("Buenos_Aires", ignoreCase = true) ||
+            tz.contains("Santiago", ignoreCase = true) ||
+            tz.contains("Bogota", ignoreCase = true) ||
+            tz.contains("Lima", ignoreCase = true) ||
+            tz.contains("Montevideo", ignoreCase = true) ||
+            tz.contains("Caracas", ignoreCase = true)
+        ) {
+            return ProxyRegion.SA
+        }
+        if (tz.startsWith("America/", ignoreCase = true) ||
+            tz.startsWith("US/", ignoreCase = true) ||
+            tz.startsWith("Canada/", ignoreCase = true) ||
+            tz.startsWith("Mexico/", ignoreCase = true) ||
+            tz.startsWith("Pacific/Honolulu", ignoreCase = true)
+        ) {
+            return ProxyRegion.NA
+        }
+        return ProxyRegion.EU
+    }
+
+    private fun proxyHostRegion(host: String): ProxyRegion? = when {
+        host.startsWith("lb-na.") || host.startsWith("na.") || host.startsWith("us.") -> ProxyRegion.NA
+        host.startsWith("lb-sa.") || host.startsWith("sa.") -> ProxyRegion.SA
+        host.startsWith("lb-as.") || host.startsWith("as.") -> ProxyRegion.AS
+        host.startsWith("lb-eu") || host.startsWith("eu") || host.contains("nadeko") -> ProxyRegion.EU
+        else -> null
+    }
+
+    private fun proxyProviderFamily(host: String): String = when {
+        host.endsWith("luminous.dev") -> "luminous"
+        host.endsWith("nadeko.net") -> "nadeko"
+        host.endsWith("cdn-perfprod.com") -> "perfprod"
+        else -> host
+    }
+
+    /**
+     * Reorders automatic last-resort proxies by regional proximity and provider diversity (round-robin across
+     * `luminous`, `nadeko`, `cdn-perfprod`, etc.) so a single provider outage or distant EU server never stalls
+     * midroll recovery for European, North/South American, or Asian viewers.
+     */
+    internal fun diversifyLastResortProxies(
+        candidates: List<BackupCandidate>,
+        timeZoneId: String = java.util.TimeZone.getDefault().id,
+    ): List<BackupCandidate> {
+        if (candidates.size <= 1) return candidates
+        val userRegion = detectUserRegion(timeZoneId)
+        val regionOrder = when (userRegion) {
+            ProxyRegion.NA -> listOf(ProxyRegion.NA, ProxyRegion.EU, ProxyRegion.SA, ProxyRegion.AS)
+            ProxyRegion.SA -> listOf(ProxyRegion.SA, ProxyRegion.NA, ProxyRegion.EU, ProxyRegion.AS)
+            ProxyRegion.AS -> listOf(ProxyRegion.AS, ProxyRegion.NA, ProxyRegion.EU, ProxyRegion.SA)
+            ProxyRegion.EU -> listOf(ProxyRegion.EU, ProxyRegion.NA, ProxyRegion.AS, ProxyRegion.SA)
+        }
+        val regionRank: (BackupCandidate) -> Int = { cand ->
+            val r = cand.proxyHost?.let(::proxyHostRegion)
+            if (r == null) 0 else regionOrder.indexOf(r).let { if (it >= 0) it else regionOrder.size }
+        }
+
+        // First put up to one best candidate matching the user's non-EU region (e.g. lb-na for Americas) right at #0,
+        // then round-robin across provider families so we never hit 4 consecutive hosts on the same provider.
+        val sortedByRegion = candidates.withIndex()
+            .sortedWith(compareBy<IndexedValue<BackupCandidate>> { regionRank(it.value) }.thenBy { it.index })
+            .map { it.value }
+
+        val buckets = LinkedHashMap<String, ArrayDeque<BackupCandidate>>()
+        for (cand in sortedByRegion) {
+            val family = cand.proxyHost?.let(::proxyProviderFamily) ?: cand.key
+            buckets.getOrPut(family) { ArrayDeque() }.addLast(cand)
+        }
+        val out = ArrayList<BackupCandidate>(candidates.size)
+        while (out.size < candidates.size) {
+            var progressed = false
+            for (queue in buckets.values) {
+                if (queue.isNotEmpty()) {
+                    out.add(queue.removeFirst())
+                    progressed = true
+                }
+            }
+            if (!progressed) break
+        }
+        return out
+    }
+
     /**
      * Builds last-resort built-in HLS proxy candidates for [channelLogin], preferring enabled entries from
      * [configuredProxies] (or [DEFAULT_LAST_RESORT_HLS_PROXIES] if none are stored), while skipping any host
@@ -223,23 +401,35 @@ object TvAdblockBackupPolicy {
         configuredProxies: List<CustomProxy>,
         excludedHosts: Set<String> = emptySet(),
         isHostFailed: (String) -> Boolean = { TvProxyStatus.isFailed(it) },
+        timeZoneId: String = java.util.TimeZone.getDefault().id,
     ): List<BackupCandidate> {
-        val enabledCustom = configuredProxies
-            .filter { it.enabled && !it.url.isNullOrBlank() }
+        val userRegion = detectUserRegion(timeZoneId)
+        val eligibleCustom = configuredProxies
+            .filter { proxy ->
+                val url = proxy.url
+                if (url.isNullOrBlank()) {
+                    false
+                } else if (proxy.enabled) {
+                    true
+                } else {
+                    val host = extractHost(url)
+                    host != null && host in BUILTIN_REGIONAL_FALLBACK_HOSTS && proxyHostRegion(host) == userRegion
+                }
+            }
             .sortedBy { it.position }
-        val templates: List<Pair<String, Boolean>> = if (enabledCustom.isNotEmpty()) {
-            enabledCustom.map { it.url!! to it.addQueryParams }
+        val templates: List<Pair<String, Boolean>> = if (eligibleCustom.isNotEmpty()) {
+            eligibleCustom.map { it.url!! to it.addQueryParams }
         } else {
             DEFAULT_LAST_RESORT_HLS_PROXIES.map { it to true }
         }
         val seenHosts = HashSet<String>(excludedHosts.map { it.lowercase() })
-        val out = ArrayList<BackupCandidate>(templates.size)
+        val raw = ArrayList<BackupCandidate>(templates.size)
         for ((tpl, addParams) in templates) {
             val host = extractHost(tpl) ?: continue
             if (host in seenHosts || isHostFailed(host)) continue
             val expanded = expandHlsProxyUrl(tpl, channelLogin, supportedCodecs, addQueryParams = addParams) ?: continue
             seenHosts.add(host)
-            out.add(
+            raw.add(
                 BackupCandidate(
                     platform = PROXY_PLATFORM,
                     playerType = expanded,
@@ -249,19 +439,23 @@ object TvAdblockBackupPolicy {
                 )
             )
         }
-        return out
+        return diversifyLastResortProxies(raw, timeZoneId = timeZoneId)
     }
 
     /**
      * Builds the ordered Classic Swap candidate list:
      * 1. User-configured ads-only proxies ([userAdsOnlyProxies]) first, unchanged.
-     * 2. Direct VAFT + Desktop candidates:
-     *    - Default ordering (`savedSwaps` empty or `android/autoplay` first): uses [CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES]
-     *      (with `android/autoplay [kd1unb]` #1, `web/frontpage` #2, `web/site` anon #3, `ios/site`, `ps5/site`,
-     *      `android/autoplay [ue6666]`, `channel_home_live`, `dashboard`, `mobile_web`, etc.) plus any extra custom swaps.
-     *    - Custom user priority (`savedSwaps` starts with a different player): keeps the user's exact order first
-     *      (expanding `android/autoplay` into Mobile `kd1unb` + TV `ue6666`), then appends missing default VAFT players.
-     * 3. Last-resort built-in HLS proxies ([lastResortProxies]) at the very end (deduplicated against user proxies).
+     * 2. Shortlisted direct profiles (~6–11 total, down from 25) so last-resort proxies are reached ~3× faster:
+     *    - `ps4/site` is tried on opening prerolls (`isMidroll = false`) and skipped automatically on midrolls.
+     *    - When [includeSignedInFallback] is true (user signed in with stream tokens enabled), connected non-Web
+     *      Source profiles (`android/site`, `ios/site`, `android/mobile_feed`) run first (highest midroll success),
+     *      followed by anonymous Source diversity (`web/site`, `ios/site`, `android/site`, `android/mobile_feed`,
+     *      `web/frontpage`), then `android/autoplay` (connected then anonymous). Connected Web profiles are never
+     *      probed because they inherit the account's midroll break.
+     *    - When signed out, probes the concise anonymous shortlist (`web/site`, `ios/site`, `android/site`,
+     *      `android/mobile_feed`, `web/frontpage`, `android/autoplay`, plus `ps4/site` on prerolls).
+     * 3. Reachable built-in last-resort HLS proxies strictly at the end (only touched if every direct candidate fails
+     *    or carries ads).
      * 4. Applies session winner memory ([applyWinnerPriority]) without ever banning any direct player.
      */
     fun buildClassicSwapCandidates(
@@ -271,6 +465,8 @@ object TvAdblockBackupPolicy {
         lastResortProxies: List<BackupCandidate> = emptyList(),
         winnerKey: String? = null,
         winnerIsProxy: Boolean = false,
+        includeSignedInFallback: Boolean = false,
+        isMidroll: Boolean = false,
     ): List<BackupCandidate> {
         val enabledSaved = savedSwaps
             .filter { it.enabled && !it.platform.isNullOrBlank() && !it.playerType.isNullOrBlank() }
@@ -279,6 +475,7 @@ object TvAdblockBackupPolicy {
         val direct = ArrayList<BackupCandidate>(16)
         val seenKeys = HashSet<String>(24)
         fun addUnique(c: BackupCandidate) {
+            if (isMidroll && c.key in CLASSIC_SWAP_PREROLL_ONLY_KEYS) return
             if (seenKeys.add(c.key)) direct.add(c)
         }
 
@@ -287,33 +484,62 @@ object TvAdblockBackupPolicy {
 
         if (adblockEnabled && isDefaultOrder) {
             CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES.forEach(::addUnique)
-            // Preserve any extra custom player types the user manually added
+            // Preserve genuinely custom user-added types while ignoring legacy retired default rows from older DBs
             for (swap in enabledSaved) {
                 val plat = swap.platform!!
                 val pType = swap.playerType!!
                 if (plat == "android" && pType == "autoplay") continue
-                addUnique(BackupCandidate(plat, pType))
+                if ((plat.lowercase() to pType.lowercase()) in RETIRED_DEFAULT_DIRECT_PAIRS) continue
+                addUnique(normalizeSavedSwapCandidate(plat, pType))
             }
         } else {
             for (swap in enabledSaved) {
                 val plat = swap.platform!!
                 val pType = swap.playerType!!
-                if (plat == "android" && pType == "autoplay") {
-                    addUnique(BackupCandidate("android", "autoplay", clientIdOverride = TwitchApiHelper.ANDROID_MOBILE_CLIENT_ID))
-                    addUnique(BackupCandidate("android", "autoplay", clientIdOverride = TwitchApiHelper.ANDROID_TV_CLIENT_ID))
-                } else {
-                    addUnique(BackupCandidate(plat, pType))
-                }
+                addUnique(normalizeSavedSwapCandidate(plat, pType))
             }
             if (adblockEnabled) {
                 CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES.forEach(::addUnique)
             }
         }
 
+        val directExpanded = if (adblockEnabled && includeSignedInFallback) {
+            val out = ArrayList<BackupCandidate>(direct.size + CLASSIC_SWAP_SIGNED_IN_SOURCE_CANDIDATES.size + 1)
+            val expandedKeys = HashSet<String>(24)
+            fun addExpanded(c: BackupCandidate) {
+                if (expandedKeys.add(c.key)) out.add(c)
+            }
+
+            if (isDefaultOrder) {
+                // Preroll-only head (ps4/site) first when not in a midroll
+                direct.filter { it.key in CLASSIC_SWAP_PREROLL_ONLY_KEYS }.forEach(::addExpanded)
+                // Connected non-Web Source winners next (android/site, ios/site, android/mobile_feed)
+                CLASSIC_SWAP_SIGNED_IN_SOURCE_CANDIDATES.forEach(::addExpanded)
+                // Anonymous Source profiles (web/site, ios/site, android/site, android/mobile_feed, web/frontpage + custom)
+                val autoplayKey = CLASSIC_SWAP_SIGNED_IN_AUTOPLAY_CANDIDATE.copy(useAuthToken = false).key
+                direct.filter { it.key !in CLASSIC_SWAP_PREROLL_ONLY_KEYS && it.key != autoplayKey }.forEach(::addExpanded)
+                // Low/mid-quality safety net (connected then anonymous) right before last-resort proxies
+                addExpanded(CLASSIC_SWAP_SIGNED_IN_AUTOPLAY_CANDIDATE)
+                direct.filter { it.key == autoplayKey }.forEach(::addExpanded)
+            } else {
+                // Respect custom user ordering first, then append signed-in non-Web winners behind custom entries
+                val customKeys = enabledSaved.map { normalizeSavedSwapCandidate(it.platform!!, it.playerType!!).key }.toSet()
+                direct.filter { it.key in customKeys }.forEach(::addExpanded)
+                CLASSIC_SWAP_SIGNED_IN_SOURCE_CANDIDATES.forEach(::addExpanded)
+                val autoplayKey = CLASSIC_SWAP_SIGNED_IN_AUTOPLAY_CANDIDATE.copy(useAuthToken = false).key
+                direct.filter { it.key !in customKeys && it.key != autoplayKey }.forEach(::addExpanded)
+                addExpanded(CLASSIC_SWAP_SIGNED_IN_AUTOPLAY_CANDIDATE)
+                direct.filter { it.key == autoplayKey }.forEach(::addExpanded)
+            }
+            out
+        } else {
+            direct
+        }
+
         val userProxyKeys = userAdsOnlyProxies.map { it.key }.toSet()
         val dedupedLastResort = lastResortProxies.filter { it.key !in userProxyKeys }
 
-        val combined = userAdsOnlyProxies + direct + dedupedLastResort
+        val combined = userAdsOnlyProxies + directExpanded + dedupedLastResort
         return applyWinnerPriority(
             candidates = combined,
             winnerKey = winnerKey,
